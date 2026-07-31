@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { ThrottlerModule, ThrottlerGuard } from '@nestjs/throttler';
+import { ScheduleModule } from '@nestjs/schedule';
 import { APP_GUARD } from '@nestjs/core';
 import { ReadingsModule } from './readings/readings.module';
 import { RankingModule } from './ranking/ranking.module';
@@ -21,6 +22,9 @@ import { SpeedtestModule } from './speedtest/speedtest.module';
 
     // Rate limit every route by default — read endpoints get scraped too.
     ThrottlerModule.forRoot([{ ttl: 60_000, limit: 100 }]),
+
+    // Powers the tile recomputation cron in TileService.
+    ScheduleModule.forRoot(),
 
     ReadingsModule,
     RankingModule,

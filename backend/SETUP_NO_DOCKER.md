@@ -5,9 +5,9 @@ Everything below runs on free tiers. Total setup time: ~20 minutes.
 ## 1. Database — Supabase (Postgres + PostGIS)
 1. Create a free project at supabase.com.
 2. Open the SQL editor and run:
-   ```sql
+```sql
    CREATE EXTENSION IF NOT EXISTS postgis;
-   ```
+```
 3. Go to Project Settings → Database → Connection string (URI, "Transaction" mode).
    Copy it into `DATABASE_URL` in your `.env`. Keep `?sslmode=require` at the end.
 
