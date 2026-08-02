@@ -2,25 +2,18 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
+import 'package:geolocator/geolocator.dart';
 import 'tile_repository.dart';
 
-/// One flat color per carrier. Swap for exact brand colors later if you
-/// want, but keep them visually distinct — that's what actually matters
-/// for a glanceable "who controls this area" map.
 const Map<String, Color> kCarrierColors = {
   'MTN': Color(0xFFF2B705),
   'Airtel': Color(0xFFE53935),
   'Glo': Color(0xFF2E7D32),
-  'T2': Color(0xFF1565C0), // 9mobile
+  'T2': Color(0xFF1565C0),
 };
 
-Color _colorFor(String carrier) =>
-    kCarrierColors[carrier] ?? const Color(0xFF9E9E9E);
+Color _colorFor(String carrier) => kCarrierColors[carrier] ?? const Color(0xFF9E9E9E);
 
-/// No API key, no billing account, no Google Cloud project needed — this
-/// uses OpenStreetMap's free tile server. Swap the TileLayer's urlTemplate
-/// for a Google/Mapbox tile URL later if you want a different base map;
-/// nothing else in this file or the backend needs to change.
 class CoverageMapScreen extends StatefulWidget {
   final String backendBaseUrl;
   final LatLng initialCenter;
@@ -28,7 +21,6 @@ class CoverageMapScreen extends StatefulWidget {
   const CoverageMapScreen({
     super.key,
     required this.backendBaseUrl,
-    // Defaults to Ile-Ife.
     this.initialCenter = const LatLng(7.5183, 4.5561),
   });
 
@@ -37,8 +29,7 @@ class CoverageMapScreen extends StatefulWidget {
 }
 
 class _CoverageMapScreenState extends State<CoverageMapScreen> {
-  late final TileRepository _repo =
-      TileRepository(baseUrl: widget.backendBaseUrl);
+  late final TileRepository _repo = TileRepository(baseUrl: widget.backendBaseUrl);
   final MapController _mapController = MapController();
 
   List<Polygon> _polygons = [];
@@ -49,10 +40,6 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
   @override
   void initState() {
     super.initState();
-    // Debounced on ANY map event (pan, zoom, fling) rather than filtering
-    // for a specific "move end" event type — more robust to flutter_map
-    // API changes across versions, and the effect is the same: fetch once
-    // things settle, not once per frame.
     _mapEventSub = _mapController.mapEventStream.listen((_) {
       _debounce?.cancel();
       _debounce = Timer(const Duration(milliseconds: 300), _loadTiles);
@@ -109,6 +96,20 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
     }
   }
 
+  Future<void> _goToMyLocation() async {
+    try {
+      final enabled = await Geolocator.isLocationServiceEnabled();
+      if (!enabled) return;
+      var permission = await Geolocator.checkPermission();
+      if (permission == LocationPermission.denied) {
+        permission = await Geolocator.requestPermission();
+      }
+      if (permission == LocationPermission.denied || permission == LocationPermission.deniedForever) return;
+      final position = await Geolocator.getCurrentPosition();
+      _mapController.move(LatLng(position.latitude, position.longitude), 17);
+    } catch (_) {}
+  }
+
   void _showTileInfo(CoverageTile tile) {
     showModalBottomSheet(
       context: context,
@@ -120,17 +121,9 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
           children: [
             Row(
               children: [
-                Container(
-                  width: 14,
-                  height: 14,
-                  decoration: BoxDecoration(
-                    color: _colorFor(tile.carrier),
-                    shape: BoxShape.circle,
-                  ),
-                ),
+                Container(width: 14, height: 14, decoration: BoxDecoration(color: _colorFor(tile.carrier), shape: BoxShape.circle)),
                 const SizedBox(width: 8),
-                Text(tile.carrier,
-                    style: Theme.of(context).textTheme.titleMedium),
+                Text(tile.carrier, style: Theme.of(context).textTheme.titleMedium),
               ],
             ),
             const SizedBox(height: 8),
@@ -144,46 +137,100 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
 
   @override
   Widget build(BuildContext context) {
-    return Stack(
-      children: [
-        FlutterMap(
-          mapController: _mapController,
-          options: MapOptions(
-            initialCenter: widget.initialCenter,
-            initialZoom: 14,
-            onTap: (tapPosition, point) {
-              for (final polygon in _polygons) {
-                final tile = polygon.hitValue as CoverageTile?;
-                if (tile == null) continue;
-                final inLat = point.latitude >= tile.south && point.latitude <= tile.north;
-                final inLng = point.longitude >= tile.west && point.longitude <= tile.east;
-                if (inLat && inLng) {
-                  _showTileInfo(tile);
-                  break;
-                }
-              }
-            },
-          ),
-          children: [
-            TileLayer(
-              urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-              userAgentPackageName: 'ng.hotwork.app',
-            ),
-            PolygonLayer(polygons: _polygons),
-            const RichAttributionWidget(
-              attributions: [
-                TextSourceAttribution('OpenStreetMap contributors'),
-              ],
-            ),
+    return Scaffold(
+      appBar: AppBar(
+        title: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: const [
+            Icon(Icons.wifi_tethering, size: 22),
+            SizedBox(width: 8),
+            Text('Hotwork — Live Coverage'),
           ],
         ),
-        if (_loading)
-          const Positioned(
-            top: 12,
-            right: 12,
-            child: CircularProgressIndicator(strokeWidth: 2),
+      ),
+      body: Stack(
+        children: [
+          FlutterMap(
+            mapController: _mapController,
+            options: MapOptions(
+              initialCenter: widget.initialCenter,
+              initialZoom: 16,
+              minZoom: 3,
+              maxZoom: 19,
+              onTap: (tapPosition, point) {
+                for (final polygon in _polygons) {
+                  final tile = polygon.hitValue as CoverageTile?;
+                  if (tile == null) continue;
+                  final inLat = point.latitude >= tile.south && point.latitude <= tile.north;
+                  final inLng = point.longitude >= tile.west && point.longitude <= tile.east;
+                  if (inLat && inLng) {
+                    _showTileInfo(tile);
+                    break;
+                  }
+                }
+              },
+            ),
+            children: [
+              TileLayer(
+                urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                userAgentPackageName: 'ng.hotwork.app',
+                maxNativeZoom: 19,
+              ),
+              PolygonLayer(polygons: _polygons),
+              MarkerLayer(
+                markers: [
+                  Marker(
+                    point: widget.initialCenter,
+                    width: 44,
+                    height: 44,
+                    child: const Icon(Icons.wifi_tethering, color: Colors.blueAccent, size: 36),
+                  ),
+                ],
+              ),
+              const RichAttributionWidget(
+                attributions: [TextSourceAttribution('OpenStreetMap contributors')],
+              ),
+            ],
           ),
-      ],
+          if (_loading)
+            const Positioned(top: 12, right: 12, child: CircularProgressIndicator(strokeWidth: 2)),
+          Positioned(
+            left: 16,
+            bottom: 16,
+            child: Card(
+              elevation: 3,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Text('Best network here', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
+                    const SizedBox(height: 6),
+                    ...kCarrierColors.entries.map(
+                      (e) => Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 2),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Container(width: 12, height: 12, decoration: BoxDecoration(color: e.value, shape: BoxShape.circle)),
+                            const SizedBox(width: 6),
+                            Text(e.key, style: const TextStyle(fontSize: 12)),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+      floatingActionButton: FloatingActionButton(
+        onPressed: _goToMyLocation,
+        child: const Icon(Icons.my_location),
+      ),
     );
   }
 }
