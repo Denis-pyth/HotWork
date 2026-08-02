@@ -62,7 +62,7 @@ class _SpeedTestScreenState extends State<SpeedTestScreen> {
       _saveMessage = null;
     });
     try {
-      final service = SpeedTestService(_libreSpeedUrl!);
+      final service = SpeedTestService('${widget.backendBaseUrl}/api');
       final result = await service.run(onPhase: (phase) {
         if (mounted) setState(() => _phase = phase);
       });
