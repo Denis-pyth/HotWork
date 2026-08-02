@@ -17,7 +17,7 @@ import { SpeedtestModule } from './speedtest/speedtest.module';
       url: process.env.DATABASE_URL,
       ssl: { rejectUnauthorized: false }, // Supabase requires SSL
       autoLoadEntities: true,
-      synchronize: process.env.NODE_ENV !== 'production', // migrations only in prod
+      synchronize: false, // schema is owned by migrations now, not auto-sync
     }),
 
     // Rate limit every route by default — read endpoints get scraped too.
