@@ -1,3 +1,4 @@
+import * as express from 'express';
 import 'reflect-metadata';
 import helmet from 'helmet';
 import { NestFactory } from '@nestjs/core';
@@ -18,6 +19,8 @@ async function bootstrap() {
     origin: allowedOrigins,
     credentials: true,
   });
+
+  app.use('/backend/empty.php', express.raw({ type: '*/*', limit: '5mb' }));
 
   // Reject unknown fields and coerce types at the boundary — every DTO in
   // every module relies on this running globally, don't remove it per-route.
