@@ -1,9 +1,5 @@
-import { Controller, Get, Query } from '@nestjs/common';
-import {
-  IsIn,
-  IsLatitude,
-  IsLongitude,
-} from 'class-validator';
+import { Controller, Get, Post, Query } from '@nestjs/common';
+import { IsIn, IsLatitude, IsLongitude } from 'class-validator';
 import { Type } from 'class-transformer';
 import { TileService } from './tile.service';
 
@@ -28,5 +24,12 @@ export class TilesController {
       query.north,
       query.east,
     );
+  }
+
+  // Manual trigger so you're not waiting on the 10-min cron for a demo.
+  @Post('recompute')
+  async recompute() {
+    await this.tileService.recomputeTiles();
+    return { status: 'ok' };
   }
 }
