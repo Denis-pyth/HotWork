@@ -45,10 +45,11 @@ class TileRepository {
   /// Coarser cells at low zoom keep the response small; finer cells at
   /// high zoom give street-level accuracy. Matches PRECISIONS in
   /// TileService on the backend — keep these two lists in sync.
-  static int precisionForZoom(double zoom) {
+ static int precisionForZoom(double zoom) {
     if (zoom < 11) return 5; // city-wide
     if (zoom < 15) return 6; // district
-    return 7; // street level
+    if (zoom < 17) return 7; // street level
+    return 8; // close-up — building level
   }
 
   Future<List<CoverageTile>> fetchTiles({

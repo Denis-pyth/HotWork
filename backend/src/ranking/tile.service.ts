@@ -9,11 +9,17 @@ import { REDIS_CLIENT } from './redis.provider';
 
 // Geohash precisions we pre-bake, matched to rough map zoom bands:
 // 5 -> ~4.9km cells (city-wide zoom), 6 -> ~1.2km (district zoom),
-// 7 -> ~150m (street zoom). Add more only if a zoom band actually needs it.
-const PRECISIONS = [5, 6, 7];
+// 7 -> ~150m (street zoom), 8 -> ~38m x 19m (close-up / "which building").
+const PRECISIONS = [5, 6, 7, 8];
 
-// Don't let one lonely bad (or lucky) sample flip a whole cell's color.
-const MIN_SAMPLES_PER_CELL = 3;
+// Finer cells naturally get fewer samples each — requiring 3 samples at
+// precision 8 would mean most of the map never renders on a young dataset.
+// Relax the threshold as cells get smaller.
+function minSamplesForPrecision(precision: number): number {
+  if (precision >= 8) return 1;
+  if (precision === 7) return 2;
+  return 3;
+}
 
 interface TileCarrierRow {
   cell: string;
@@ -44,8 +50,6 @@ export class TileService {
     @Inject(REDIS_CLIENT) private readonly redis: Redis,
   ) {}
 
-  // This is the only place that touches Postgres for the map. Every map pan
-  // by every user reads from Redis instead — see getTilesInBounds below.
   @Cron('*/10 * * * *')
   async recomputeTiles(): Promise<void> {
     for (const precision of PRECISIONS) {
@@ -63,9 +67,10 @@ export class TileService {
         [precision],
       );
 
+      const minSamples = minSamplesForPrecision(precision);
       const winners = new Map<string, TileCarrierRow>();
       for (const row of rows) {
-        if (Number(row.samplecount) < MIN_SAMPLES_PER_CELL) continue;
+        if (Number(row.samplecount) < minSamples) continue;
         const current = winners.get(row.cell);
         if (!current || Number(row.avgdownload) > Number(current.avgdownload)) {
           winners.set(row.cell, row);
@@ -95,8 +100,6 @@ export class TileService {
     }
   }
 
-  // Reads only ever hit Redis — this is the hot path every map user calls
-  // on every pan/zoom, so it must never fall through to Postgres.
   async getTilesInBounds(
     precision: number,
     south: number,
@@ -109,7 +112,7 @@ export class TileService {
 
     const results: TileResult[] = [];
     for (const [cell, json] of Object.entries(all)) {
-      const bbox = ngeohash.decode_bbox(cell); // [minlat, minlon, maxlat, maxlon]
+      const bbox = ngeohash.decode_bbox(cell);
       const [cellSouth, cellWest, cellNorth, cellEast] = bbox;
 
       const intersects =

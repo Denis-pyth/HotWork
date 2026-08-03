@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
+import 'routing_service.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:geolocator/geolocator.dart';
 import 'tile_repository.dart';
@@ -56,6 +57,7 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
   final Distance _distance = const Distance();
 
   List<Polygon> _polygons = [];
+  List<LatLng> _routePoints = [];
   bool _loading = false;
   Timer? _debounce;
   StreamSubscription<MapEvent>? _mapEventSub;
@@ -87,8 +89,6 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
     super.dispose();
   }
 
-  /// Gets an initial fix immediately, then keeps the blue dot moving live
-  /// as the user walks — updates every ~3 meters of movement.
   Future<void> _startLiveLocation() async {
     try {
       final enabled = await Geolocator.isLocationServiceEnabled();
@@ -166,15 +166,15 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
   }
 
   /// Searches a fixed ~700m radius around the user for a meaningfully
-  /// faster spot, independent of the current map viewport/zoom — this is
-  /// what lets us suggest "8m north" even if the visible screen is all one
-  /// color. Includes compass direction for Google-Maps-style guidance.
+  /// faster spot, independent of the current map viewport/zoom, then fetches
+  /// a real walking route to it via OSRM for Google-Maps-style guidance.
   Future<void> _computeBestNearby() async {
     if (_myPosition == null) {
       setState(() {
         _bestNearbyTile = null;
         _bestNearbyDistanceMeters = null;
         _bestNearbyDirection = null;
+        _routePoints = [];
       });
       return;
     }
@@ -225,6 +225,14 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
             ))
           : null;
     });
+
+    if (best != null) {
+      final target = LatLng((best.south + best.north) / 2, (best.west + best.east) / 2);
+      final route = await RoutingService.walkingRoute(me, target);
+      if (mounted) setState(() => _routePoints = route);
+    } else {
+      if (mounted) setState(() => _routePoints = []);
+    }
   }
 
   void _showTileInfo(CoverageTile tile) {
@@ -263,12 +271,6 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
   @override
   Widget build(BuildContext context) {
     final showGuide = _myPosition != null && _bestNearbyTile != null;
-    final guideTarget = showGuide
-        ? LatLng(
-            (_bestNearbyTile!.south + _bestNearbyTile!.north) / 2,
-            (_bestNearbyTile!.west + _bestNearbyTile!.east) / 2,
-          )
-        : null;
 
     return Scaffold(
       appBar: AppBar(
@@ -318,13 +320,13 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
                 maxZoom: 19,
               ),
               PolygonLayer(polygons: _polygons),
-              if (showGuide && guideTarget != null)
+              if (_routePoints.length > 1)
                 PolylineLayer(
                   polylines: [
                     Polyline(
-                      points: [_myPosition!, guideTarget],
-                      strokeWidth: 3,
-                      color: Colors.blueAccent.withOpacity(0.8),
+                      points: _routePoints,
+                      strokeWidth: 4,
+                      color: Colors.blueAccent.withOpacity(0.85),
                     ),
                   ],
                 ),
@@ -337,9 +339,9 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
                       height: 40,
                       child: const Icon(Icons.my_location, color: Colors.blueAccent, size: 32),
                     ),
-                  if (showGuide && guideTarget != null)
+                  if (showGuide && _routePoints.isNotEmpty)
                     Marker(
-                      point: guideTarget,
+                      point: _routePoints.last,
                       width: 44,
                       height: 44,
                       child: const Icon(Icons.bolt, color: Color(0xFF2E7D32), size: 36),

@@ -4,7 +4,7 @@ import { Type } from 'class-transformer';
 import { TileService } from './tile.service';
 
 class TilesQueryDto {
-  @Type(() => Number) @IsIn([5, 6, 7]) precision: number;
+  @Type(() => Number) @IsIn([5, 6, 7, 8]) precision: number;
   @Type(() => Number) @IsLatitude() south: number;
   @Type(() => Number) @IsLongitude() west: number;
   @Type(() => Number) @IsLatitude() north: number;
@@ -26,7 +26,6 @@ export class TilesController {
     );
   }
 
-  // Manual trigger so you're not waiting on the 10-min cron for a demo.
   @Post('recompute')
   async recompute() {
     await this.tileService.recomputeTiles();
