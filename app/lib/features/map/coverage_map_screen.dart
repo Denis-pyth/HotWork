@@ -58,7 +58,10 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
 
   List<Polygon> _polygons = [];
   List<LatLng> _routePoints = [];
+  List<RouteStep> _routeSteps = [];
+  double _routeDistanceMeters = 0;
   bool _loading = false;
+  int _consecutiveTileFailures = 0;
   Timer? _debounce;
   StreamSubscription<MapEvent>? _mapEventSub;
   StreamSubscription<Position>? _positionSub;
@@ -102,6 +105,7 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
       final initial = await Geolocator.getCurrentPosition();
       if (!mounted) return;
       setState(() => _myPosition = LatLng(initial.latitude, initial.longitude));
+      _mapController.move(_myPosition!, 19); // building-level zoom immediately
       unawaited(_computeBestNearby());
 
       _positionSub?.cancel();
@@ -117,12 +121,16 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
 
   void _recenterOnMe() {
     if (_myPosition != null) {
-      _mapController.move(_myPosition!, 17);
+      _mapController.move(_myPosition!, 19);
     } else {
       _startLiveLocation();
     }
   }
 
+  /// Loads coverage polygons for the current viewport. Stays quiet on the
+  /// first failure (usually a transient mobile-data blip that self-resolves
+  /// on the next pan/zoom); only surfaces a small, calm inline notice if
+  /// failures persist, instead of a jarring error snackbar.
   Future<void> _loadTiles() async {
     final bounds = _mapController.camera.visibleBounds;
     final zoom = _mapController.camera.zoom;
@@ -137,6 +145,7 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
         zoom: zoom,
       );
 
+      _consecutiveTileFailures = 0;
       setState(() {
         _polygons = tiles.map((tile) {
           final color = _speedColor(tile.avgDownloadMbps);
@@ -155,9 +164,24 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
         }).toList();
       });
     } catch (e) {
-      if (mounted) {
+      _consecutiveTileFailures++;
+      if (_consecutiveTileFailures >= 2 && mounted) {
+        ScaffoldMessenger.of(context).clearSnackBars();
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Could not refresh coverage data')),
+          SnackBar(
+            behavior: SnackBarBehavior.floating,
+            backgroundColor: Colors.grey.shade900,
+            margin: const EdgeInsets.only(bottom: 90, left: 16, right: 16),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+            content: const Row(
+              children: [
+                Icon(Icons.wifi_off, color: Colors.white70, size: 18),
+                SizedBox(width: 10),
+                Expanded(child: Text('Map data is taking a moment to load…', style: TextStyle(fontSize: 13))),
+              ],
+            ),
+            duration: const Duration(seconds: 2),
+          ),
         );
       }
     } finally {
@@ -165,9 +189,10 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
     }
   }
 
-  /// Searches a fixed ~700m radius around the user for a meaningfully
-  /// faster spot, independent of the current map viewport/zoom, then fetches
-  /// a real walking route to it via OSRM for Google-Maps-style guidance.
+  /// Searches a fixed ~700m radius for a better spot. First tries a
+  /// meaningful (1 Mbps+) improvement; if none exists, falls back to ANY
+  /// improvement at all, so the app never goes silent just because the
+  /// only better option nearby is a small one — that's still useful info.
   Future<void> _computeBestNearby() async {
     if (_myPosition == null) {
       setState(() {
@@ -175,6 +200,7 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
         _bestNearbyDistanceMeters = null;
         _bestNearbyDirection = null;
         _routePoints = [];
+        _routeSteps = [];
       });
       return;
     }
@@ -201,17 +227,28 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
       }
     }
 
-    CoverageTile? best;
-    double? bestDist;
-    const improvementMargin = 1.0;
-    for (final t in searchTiles) {
-      if (t.avgDownloadMbps < myCurrentSpeed + improvementMargin) continue;
-      final center = LatLng((t.south + t.north) / 2, (t.west + t.east) / 2);
-      final d = _distance.as(LengthUnit.Meter, me, center);
-      if (bestDist == null || d < bestDist) {
-        bestDist = d;
-        best = t;
+    CoverageTile? _findBest(double margin) {
+      CoverageTile? best;
+      double? bestDist;
+      for (final t in searchTiles) {
+        if (t.avgDownloadMbps < myCurrentSpeed + margin) continue;
+        final center = LatLng((t.south + t.north) / 2, (t.west + t.east) / 2);
+        final d = _distance.as(LengthUnit.Meter, me, center);
+        if (bestDist == null || d < bestDist) {
+          bestDist = d;
+          best = t;
+        }
       }
+      return best;
+    }
+
+    var best = _findBest(1.0); // prefer a meaningfully better spot
+    best ??= _findBest(0.1); // fall back to any improvement at all
+
+    double? bestDist;
+    if (best != null) {
+      final center = LatLng((best.south + best.north) / 2, (best.west + best.east) / 2);
+      bestDist = _distance.as(LengthUnit.Meter, me, center);
     }
 
     if (!mounted) return;
@@ -229,15 +266,29 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
     if (best != null) {
       final target = LatLng((best.south + best.north) / 2, (best.west + best.east) / 2);
       final route = await RoutingService.walkingRoute(me, target);
-      if (mounted) setState(() => _routePoints = route);
+      if (mounted) {
+        setState(() {
+          _routePoints = route.points;
+          _routeSteps = route.steps;
+          _routeDistanceMeters = route.totalDistanceMeters;
+        });
+      }
     } else {
-      if (mounted) setState(() => _routePoints = []);
+      if (mounted) {
+        setState(() {
+          _routePoints = [];
+          _routeSteps = [];
+        });
+      }
     }
   }
 
   void _showTileInfo(CoverageTile tile) {
     showModalBottomSheet(
       context: context,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+      ),
       builder: (_) => Padding(
         padding: const EdgeInsets.all(20),
         child: Column(
@@ -263,6 +314,66 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
             Text('${tile.avgDownloadMbps.toStringAsFixed(1)} Mbps avg download'),
             Text('${tile.sampleCount} test${tile.sampleCount == 1 ? '' : 's'} in this area'),
           ],
+        ),
+      ),
+    );
+  }
+
+  void _showDirections() {
+    if (_bestNearbyTile == null) return;
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+      ),
+      builder: (_) => DraggableScrollableSheet(
+        initialChildSize: 0.5,
+        minChildSize: 0.3,
+        maxChildSize: 0.85,
+        expand: false,
+        builder: (context, scrollController) => Padding(
+          padding: const EdgeInsets.all(20),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  const Icon(Icons.directions_walk, color: Color(0xFF2E7D32)),
+                  const SizedBox(width: 8),
+                  Text(
+                    '${_formatDistance(_routeDistanceMeters)} walk to faster internet',
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
+                ],
+              ),
+              const SizedBox(height: 4),
+              Text(
+                '${_bestNearbyTile!.avgDownloadMbps.toStringAsFixed(0)} Mbps (${_bestNearbyTile!.carrier})',
+                style: TextStyle(color: Colors.grey.shade600),
+              ),
+              const Divider(height: 24),
+              Expanded(
+                child: _routeSteps.isEmpty
+                    ? const Center(child: Text('Walk in the marked direction on the map.'))
+                    : ListView.separated(
+                        controller: scrollController,
+                        itemCount: _routeSteps.length,
+                        separatorBuilder: (_, __) => const Divider(height: 1),
+                        itemBuilder: (context, i) {
+                          final step = _routeSteps[i];
+                          return ListTile(
+                            leading: const Icon(Icons.arrow_right_alt),
+                            title: Text(step.instruction),
+                            trailing: step.distanceMeters > 0
+                                ? Text(_formatDistance(step.distanceMeters))
+                                : null,
+                          );
+                        },
+                      ),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -295,7 +406,7 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
             mapController: _mapController,
             options: MapOptions(
               initialCenter: widget.initialCenter,
-              initialZoom: 16,
+              initialZoom: 18,
               minZoom: 3,
               maxZoom: 19,
               interactionOptions: const InteractionOptions(flags: InteractiveFlag.all),
@@ -325,8 +436,8 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
                   polylines: [
                     Polyline(
                       points: _routePoints,
-                      strokeWidth: 4,
-                      color: Colors.blueAccent.withOpacity(0.85),
+                      strokeWidth: 5,
+                      color: Colors.blueAccent.withOpacity(0.9),
                     ),
                   ],
                 ),
@@ -355,11 +466,13 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
           ),
           if (_loading)
             const Positioned(top: 12, right: 12, child: CircularProgressIndicator(strokeWidth: 2)),
+
           Positioned(
             left: 16,
-            bottom: 16,
+            bottom: 96, // clears the phone's own zoom/nav chrome + our FABs
             child: Card(
               elevation: 3,
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
               child: Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                 child: Column(
@@ -377,29 +490,39 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
               ),
             ),
           ),
+
           if (showGuide)
             Positioned(
               top: 12,
               left: 16,
               right: 16,
-              child: Card(
-                color: const Color(0xFFE8F5E9),
-                elevation: 3,
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                  child: Row(
-                    children: [
-                      const Icon(Icons.bolt, color: Color(0xFF2E7D32)),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Text(
-                          'Faster internet ${_formatDistance(_bestNearbyDistanceMeters!)} '
-                          '${_bestNearbyDirection ?? ''} away — '
-                          '${_bestNearbyTile!.avgDownloadMbps.toStringAsFixed(0)} Mbps (${_bestNearbyTile!.carrier})',
-                          style: const TextStyle(fontWeight: FontWeight.w600),
-                        ),
+              child: Material(
+                color: Colors.transparent,
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(12),
+                  onTap: _showDirections,
+                  child: Card(
+                    color: const Color(0xFFE8F5E9),
+                    elevation: 3,
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.bolt, color: Color(0xFF2E7D32)),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Text(
+                              'Faster internet ${_formatDistance(_bestNearbyDistanceMeters!)} '
+                              '${_bestNearbyDirection ?? ''} away — '
+                              '${_bestNearbyTile!.avgDownloadMbps.toStringAsFixed(0)} Mbps (${_bestNearbyTile!.carrier})',
+                              style: const TextStyle(fontWeight: FontWeight.w600),
+                            ),
+                          ),
+                          const Icon(Icons.chevron_right, color: Color(0xFF2E7D32)),
+                        ],
                       ),
-                    ],
+                    ),
                   ),
                 ),
               ),
@@ -447,4 +570,4 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
     if (meters < 1000) return '${meters.round()}m';
     return '${(meters / 1000).toStringAsFixed(1)}km';
   }
-}
+}s
