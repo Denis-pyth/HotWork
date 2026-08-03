@@ -25,6 +25,7 @@ class CoverageMapScreen extends StatefulWidget {
   });
 
   @override
+  
   State<CoverageMapScreen> createState() => _CoverageMapScreenState();
 }
 
