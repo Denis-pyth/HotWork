@@ -17,8 +17,7 @@ class SpeedTestScreen extends StatefulWidget {
 class _SpeedTestScreenState extends State<SpeedTestScreen> {
   static const carriers = ['MTN', 'Airtel', 'Glo', 'T2'];
   String _carrier = 'MTN';
-
-  String? _libreSpeedUrl;
+  
   String _phase = 'loading';
   SpeedTestResult? _result;
   String? _errorMessage;
@@ -33,23 +32,7 @@ class _SpeedTestScreenState extends State<SpeedTestScreen> {
   }
 
   Future<void> _init() async {
-    setState(() {
-      _phase = 'loading';
-      _errorMessage = null;
-    });
-    try {
-      final res = await http.get(Uri.parse('${widget.backendBaseUrl}/api/speedtest/config'));
-      final json = jsonDecode(res.body) as Map<String, dynamic>;
-      final url = json['libreSpeedUrl'] as String?;
-      if (url == null) throw Exception('No speed test server configured');
-      _libreSpeedUrl = url;
-      await _runTest();
-    } catch (e) {
-      setState(() {
-        _phase = 'error';
-        _errorMessage = 'Could not reach the speed test server: $e';
-      });
-    }
+    await _runTest();
   }
 
   Future<void> _runTest() async {

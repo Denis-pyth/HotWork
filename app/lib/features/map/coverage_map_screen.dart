@@ -29,6 +29,13 @@ String _speedLabel(double mbps) {
   return 'Very slow';
 }
 
+String _compassDirection(double bearingDegrees) {
+  const directions = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
+  final normalized = (bearingDegrees + 360) % 360;
+  final index = ((normalized + 22.5) / 45).floor() % 8;
+  return directions[index];
+}
+
 class CoverageMapScreen extends StatefulWidget {
   final String backendBaseUrl;
   final LatLng initialCenter;
@@ -49,7 +56,6 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
   final Distance _distance = const Distance();
 
   List<Polygon> _polygons = [];
-  List<CoverageTile> _tiles = [];
   bool _loading = false;
   Timer? _debounce;
   StreamSubscription<MapEvent>? _mapEventSub;
@@ -58,6 +64,7 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
   LatLng? _myPosition;
   CoverageTile? _bestNearbyTile;
   double? _bestNearbyDistanceMeters;
+  String? _bestNearbyDirection;
 
   @override
   void initState() {
@@ -95,7 +102,7 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
       final initial = await Geolocator.getCurrentPosition();
       if (!mounted) return;
       setState(() => _myPosition = LatLng(initial.latitude, initial.longitude));
-      _computeBestNearby();
+      unawaited(_computeBestNearby());
 
       _positionSub?.cancel();
       _positionSub = Geolocator.getPositionStream(
@@ -103,7 +110,7 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
       ).listen((pos) {
         if (!mounted) return;
         setState(() => _myPosition = LatLng(pos.latitude, pos.longitude));
-        _computeBestNearby();
+        unawaited(_computeBestNearby());
       });
     } catch (_) {}
   }
@@ -131,7 +138,6 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
       );
 
       setState(() {
-        _tiles = tiles;
         _polygons = tiles.map((tile) {
           final color = _speedColor(tile.avgDownloadMbps);
           return Polygon(
@@ -148,7 +154,6 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
           );
         }).toList();
       });
-      _computeBestNearby();
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -160,21 +165,37 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
     }
   }
 
-  /// Finds the nearest tile that's even slightly faster than the user's
-  /// current spot — no minimum distance, so a spot just a few meters away
-  /// can still surface if it's meaningfully better.
-  void _computeBestNearby() {
-    if (_myPosition == null || _tiles.isEmpty) {
+  /// Searches a fixed ~700m radius around the user for a meaningfully
+  /// faster spot, independent of the current map viewport/zoom — this is
+  /// what lets us suggest "8m north" even if the visible screen is all one
+  /// color. Includes compass direction for Google-Maps-style guidance.
+  Future<void> _computeBestNearby() async {
+    if (_myPosition == null) {
       setState(() {
         _bestNearbyTile = null;
         _bestNearbyDistanceMeters = null;
+        _bestNearbyDirection = null;
       });
       return;
     }
 
     final me = _myPosition!;
+    const radiusDeg = 0.0065; // ~700m
+    List<CoverageTile> searchTiles;
+    try {
+      searchTiles = await _repo.fetchTiles(
+        south: me.latitude - radiusDeg,
+        north: me.latitude + radiusDeg,
+        west: me.longitude - radiusDeg,
+        east: me.longitude + radiusDeg,
+        zoom: 16,
+      );
+    } catch (_) {
+      return;
+    }
+
     double myCurrentSpeed = 0;
-    for (final t in _tiles) {
+    for (final t in searchTiles) {
       if (me.latitude >= t.south && me.latitude <= t.north && me.longitude >= t.west && me.longitude <= t.east) {
         myCurrentSpeed = max(myCurrentSpeed, t.avgDownloadMbps);
       }
@@ -182,8 +203,8 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
 
     CoverageTile? best;
     double? bestDist;
-    const improvementMargin = 1.0; // small — surfaces even nearby modest gains
-    for (final t in _tiles) {
+    const improvementMargin = 1.0;
+    for (final t in searchTiles) {
       if (t.avgDownloadMbps < myCurrentSpeed + improvementMargin) continue;
       final center = LatLng((t.south + t.north) / 2, (t.west + t.east) / 2);
       final d = _distance.as(LengthUnit.Meter, me, center);
@@ -193,9 +214,16 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
       }
     }
 
+    if (!mounted) return;
     setState(() {
       _bestNearbyTile = best;
       _bestNearbyDistanceMeters = bestDist;
+      _bestNearbyDirection = best != null
+          ? _compassDirection(_distance.bearing(
+              me,
+              LatLng((best.south + best.north) / 2, (best.west + best.east) / 2),
+            ))
+          : null;
     });
   }
 
@@ -363,7 +391,8 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
                       const SizedBox(width: 10),
                       Expanded(
                         child: Text(
-                          'Faster internet ${_formatDistance(_bestNearbyDistanceMeters!)} away — '
+                          'Faster internet ${_formatDistance(_bestNearbyDistanceMeters!)} '
+                          '${_bestNearbyDirection ?? ''} away — '
                           '${_bestNearbyTile!.avgDownloadMbps.toStringAsFixed(0)} Mbps (${_bestNearbyTile!.carrier})',
                           style: const TextStyle(fontWeight: FontWeight.w600),
                         ),

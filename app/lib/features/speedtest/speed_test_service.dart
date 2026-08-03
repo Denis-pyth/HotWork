@@ -15,6 +15,8 @@ class SpeedTestResult {
   });
 }
 
+/// baseUrl passed in already includes /api, e.g. https://hotwork.onrender.com/api
+/// Every call below appends /speedtest/... to that.
 class SpeedTestService {
   final String baseUrl;
   SpeedTestService(this.baseUrl);
@@ -25,7 +27,7 @@ class SpeedTestService {
     try {
       for (var i = 0; i < samples; i++) {
         final sw = Stopwatch()..start();
-        await client.get(Uri.parse('$baseUrl/backend/empty.php'));
+        await client.get(Uri.parse('$baseUrl/speedtest/ping'));
         sw.stop();
         results.add(sw.elapsedMicroseconds / 1000.0);
       }
@@ -35,33 +37,25 @@ class SpeedTestService {
     return results;
   }
 
-  /// Downloads a stream of garbage data and reports live throughput every
-  /// ~150ms via [onProgress] — this is what powers the fast.com-style
-  /// climbing number on screen.
   Future<double> _measureDownload({
     Duration maxDuration = const Duration(seconds: 8),
     void Function(double mbps)? onProgress,
   }) async {
     final client = http.Client();
-    final request = http.Request('GET', Uri.parse('$baseUrl/backend/garbage.php?ckSize=100'));
+    final request = http.Request('GET', Uri.parse('$baseUrl/speedtest/download'));
     final sw = Stopwatch()..start();
     var bytes = 0;
-    Timer? progressTimer;
     try {
       final streamed = await client.send(request);
       final completer = Completer<void>();
       late StreamSubscription sub;
-
-      progressTimer = Timer.periodic(const Duration(milliseconds: 150), (_) {
-        final seconds = sw.elapsedMicroseconds / 1e6;
-        if (seconds > 0.05) {
-          onProgress?.call((bytes * 8) / seconds / 1e6);
-        }
-      });
-
       sub = streamed.stream.listen(
         (chunk) {
           bytes += chunk.length;
+          final seconds = sw.elapsedMicroseconds / 1e6;
+          if (seconds > 0 && onProgress != null) {
+            onProgress((bytes * 8) / seconds / 1e6);
+          }
           if (sw.elapsed >= maxDuration) {
             sub.cancel();
             if (!completer.isCompleted) completer.complete();
@@ -77,7 +71,6 @@ class SpeedTestService {
       );
       await completer.future;
     } finally {
-      progressTimer?.cancel();
       sw.stop();
       client.close();
     }
@@ -90,7 +83,7 @@ class SpeedTestService {
     final rand = Random();
     final data = List<int>.generate(sizeBytes, (_) => rand.nextInt(256));
     final sw = Stopwatch()..start();
-    await http.post(Uri.parse('$baseUrl/backend/empty.php'), body: data);
+    await http.post(Uri.parse('$baseUrl/speedtest/upload'), body: data);
     sw.stop();
     final seconds = sw.elapsedMicroseconds / 1e6;
     if (seconds <= 0) return 0;
