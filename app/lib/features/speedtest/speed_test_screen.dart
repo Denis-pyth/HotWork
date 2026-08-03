@@ -6,9 +6,6 @@ import 'package:latlong2/latlong.dart';
 import '../map/coverage_map_screen.dart';
 import 'speed_test_service.dart';
 
-/// Loads, auto-runs a real speed test against your own LibreSpeed server,
-/// shows the numbers, then automatically saves the result (with real GPS
-/// location) to the coverage map — the fast.com experience, self-hosted.
 class SpeedTestScreen extends StatefulWidget {
   final String backendBaseUrl;
   const SpeedTestScreen({super.key, required this.backendBaseUrl});
@@ -27,6 +24,7 @@ class _SpeedTestScreenState extends State<SpeedTestScreen> {
   String? _errorMessage;
   String? _saveMessage;
   LatLng? _lastPosition;
+  double _liveMbps = 0;
 
   @override
   void initState() {
@@ -60,15 +58,22 @@ class _SpeedTestScreenState extends State<SpeedTestScreen> {
       _result = null;
       _errorMessage = null;
       _saveMessage = null;
+      _liveMbps = 0;
     });
     try {
       final service = SpeedTestService('${widget.backendBaseUrl}/api');
-      final result = await service.run(onPhase: (phase) {
-        if (mounted) setState(() => _phase = phase);
-      });
+      final result = await service.run(
+        onPhase: (phase) {
+          if (mounted) setState(() => _phase = phase);
+        },
+        onDownloadProgress: (mbps) {
+          if (mounted) setState(() => _liveMbps = mbps);
+        },
+      );
       setState(() {
         _phase = 'done';
         _result = result;
+        _liveMbps = result.downloadMbps;
       });
       await _saveReading(result);
     } catch (e) {
@@ -130,13 +135,13 @@ class _SpeedTestScreenState extends State<SpeedTestScreen> {
       case 'loading':
         return 'Connecting…';
       case 'ping':
-        return 'Measuring ping…';
+        return 'Preparing…';
       case 'download':
-        return 'Measuring download speed…';
+        return 'DOWNLOAD Mbps';
       case 'upload':
-        return 'Measuring upload speed…';
+        return 'Measuring upload…';
       case 'done':
-        return 'Done';
+        return 'DOWNLOAD Mbps';
       case 'error':
         return 'Something went wrong';
       default:
@@ -144,10 +149,21 @@ class _SpeedTestScreenState extends State<SpeedTestScreen> {
     }
   }
 
+  bool get _isTesting => _phase == 'ping' || _phase == 'download' || _phase == 'upload';
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Hotwork')),
+      appBar: AppBar(
+        title: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: const [
+            Icon(Icons.network_check, size: 22),
+            SizedBox(width: 8),
+            Text('Hotwork'),
+          ],
+        ),
+      ),
       body: Center(
         child: SingleChildScrollView(
           padding: const EdgeInsets.all(24),
@@ -165,19 +181,61 @@ class _SpeedTestScreenState extends State<SpeedTestScreen> {
                   );
                 }).toList(),
               ),
-              const SizedBox(height: 32),
-              if (_phase != 'done' && _phase != 'error') const CircularProgressIndicator(),
-              const SizedBox(height: 16),
-              Text(_phaseLabel, style: Theme.of(context).textTheme.titleMedium),
+              const SizedBox(height: 40),
+
+              // Fast.com-style big animated number, shown during ping/download.
+              if (_phase != 'error') ...[
+                SizedBox(
+                  width: 220,
+                  height: 220,
+                  child: Stack(
+                    alignment: Alignment.center,
+                    children: [
+                      SizedBox(
+                        width: 220,
+                        height: 220,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 4,
+                          value: _isTesting ? null : 1,
+                          valueColor: AlwaysStoppedAnimation(
+                            _phase == 'done' ? Colors.green : Theme.of(context).colorScheme.primary,
+                          ),
+                        ),
+                      ),
+                      Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          TweenAnimationBuilder<double>(
+                            tween: Tween(begin: 0, end: _liveMbps),
+                            duration: const Duration(milliseconds: 250),
+                            builder: (context, value, _) => Text(
+                              value.toStringAsFixed(1),
+                              style: const TextStyle(fontSize: 48, fontWeight: FontWeight.bold),
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            'Mbps',
+                            style: TextStyle(color: Colors.grey.shade600, fontWeight: FontWeight.w600),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Text(_phaseLabel, style: Theme.of(context).textTheme.titleSmall),
+              ],
+
               const SizedBox(height: 24),
               if (_result != null) ...[
-                _StatRow(label: 'Download', value: '${_result!.downloadMbps.toStringAsFixed(1)} Mbps'),
-                _StatRow(label: 'Upload', value: '${_result!.uploadMbps.toStringAsFixed(1)} Mbps'),
-                _StatRow(label: 'Ping', value: '${_result!.pingMs.toStringAsFixed(0)} ms'),
-                _StatRow(label: 'Jitter', value: '${_result!.jitterMs.toStringAsFixed(0)} ms'),
-                const SizedBox(height: 16),
+                Text(
+                  'Upload: ${_result!.uploadMbps.toStringAsFixed(1)} Mbps',
+                  style: const TextStyle(fontSize: 16, color: Colors.grey),
+                ),
+                const SizedBox(height: 12),
                 if (_saveMessage != null)
-                  Text(_saveMessage!, style: const TextStyle(color: Colors.grey)),
+                  Text(_saveMessage!, style: const TextStyle(color: Colors.grey, fontSize: 12)),
                 const SizedBox(height: 24),
                 ElevatedButton(onPressed: _runTest, child: const Text('Test again')),
                 const SizedBox(height: 12),
@@ -200,26 +258,6 @@ class _SpeedTestScreenState extends State<SpeedTestScreen> {
             ],
           ),
         ),
-      ),
-    );
-  }
-}
-
-class _StatRow extends StatelessWidget {
-  final String label;
-  final String value;
-  const _StatRow({required this.label, required this.value});
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 4),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          SizedBox(width: 100, child: Text(label)),
-          Text(value, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 18)),
-        ],
       ),
     );
   }

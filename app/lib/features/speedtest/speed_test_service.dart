@@ -15,10 +15,6 @@ class SpeedTestResult {
   });
 }
 
-/// Talks directly to a self-hosted LibreSpeed backend's raw endpoints
-/// (backend/garbage.php for download, backend/empty.php for upload/ping) —
-/// the same endpoints LibreSpeed's own web UI uses internally. This gives a
-/// real, automatic, in-app speed test with no manual entry and no new tab.
 class SpeedTestService {
   final String baseUrl;
   SpeedTestService(this.baseUrl);
@@ -39,15 +35,30 @@ class SpeedTestService {
     return results;
   }
 
-  Future<double> _measureDownload({Duration maxDuration = const Duration(seconds: 8)}) async {
+  /// Downloads a stream of garbage data and reports live throughput every
+  /// ~150ms via [onProgress] — this is what powers the fast.com-style
+  /// climbing number on screen.
+  Future<double> _measureDownload({
+    Duration maxDuration = const Duration(seconds: 8),
+    void Function(double mbps)? onProgress,
+  }) async {
     final client = http.Client();
     final request = http.Request('GET', Uri.parse('$baseUrl/backend/garbage.php?ckSize=100'));
     final sw = Stopwatch()..start();
     var bytes = 0;
+    Timer? progressTimer;
     try {
       final streamed = await client.send(request);
       final completer = Completer<void>();
       late StreamSubscription sub;
+
+      progressTimer = Timer.periodic(const Duration(milliseconds: 150), (_) {
+        final seconds = sw.elapsedMicroseconds / 1e6;
+        if (seconds > 0.05) {
+          onProgress?.call((bytes * 8) / seconds / 1e6);
+        }
+      });
+
       sub = streamed.stream.listen(
         (chunk) {
           bytes += chunk.length;
@@ -66,12 +77,13 @@ class SpeedTestService {
       );
       await completer.future;
     } finally {
+      progressTimer?.cancel();
       sw.stop();
       client.close();
     }
     final seconds = sw.elapsedMicroseconds / 1e6;
     if (seconds <= 0 || bytes == 0) return 0;
-    return (bytes * 8) / seconds / 1e6; // Mbps
+    return (bytes * 8) / seconds / 1e6;
   }
 
   Future<double> _measureUpload({int sizeBytes = 2 * 1024 * 1024}) async {
@@ -85,7 +97,10 @@ class SpeedTestService {
     return (sizeBytes * 8) / seconds / 1e6;
   }
 
-  Future<SpeedTestResult> run({void Function(String phase)? onPhase}) async {
+  Future<SpeedTestResult> run({
+    void Function(String phase)? onPhase,
+    void Function(double mbps)? onDownloadProgress,
+  }) async {
     onPhase?.call('ping');
     final pings = await _measurePings();
     pings.sort();
@@ -97,7 +112,7 @@ class SpeedTestService {
     final jitter = pings.length > 1 ? jitterSum / (pings.length - 1) : 0.0;
 
     onPhase?.call('download');
-    final download = await _measureDownload();
+    final download = await _measureDownload(onProgress: onDownloadProgress);
 
     onPhase?.call('upload');
     final upload = await _measureUpload();
