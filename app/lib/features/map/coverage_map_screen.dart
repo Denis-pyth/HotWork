@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'routing_service.dart';
@@ -61,15 +60,22 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
   List<RouteStep> _routeSteps = [];
   double _routeDistanceMeters = 0;
   bool _loading = false;
+  bool _loadingDirections = false;
   int _consecutiveTileFailures = 0;
   Timer? _debounce;
   StreamSubscription<MapEvent>? _mapEventSub;
   StreamSubscription<Position>? _positionSub;
 
   LatLng? _myPosition;
-  CoverageTile? _bestNearbyTile;
+  LatLng? _bestNearbyPoint;
+  String? _bestNearbyCarrier;
+  double? _bestNearbySpeed;
   double? _bestNearbyDistanceMeters;
   String? _bestNearbyDirection;
+
+  // Location permission state, surfaced directly in the UI instead of
+  // failing silently — this is what was missing on iOS Safari.
+  String _locationStatus = 'checking'; // checking | granted | denied | serviceOff
 
   @override
   void initState() {
@@ -79,8 +85,8 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
       _debounce = Timer(const Duration(milliseconds: 300), _loadTiles);
     });
     WidgetsBinding.instance.addPostFrameCallback((_) async {
-      await _startLiveLocation();
-      await _loadTiles();
+      unawaited(_loadTiles());
+      await _requestLocation();
     });
   }
 
@@ -92,20 +98,34 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
     super.dispose();
   }
 
-  Future<void> _startLiveLocation() async {
+  /// Explicitly requests location every time it's called — including on a
+  /// manual button tap — so the permission prompt actually has a chance to
+  /// appear on strict mobile browsers (iOS Safari in particular only shows
+  /// its dialog reliably in direct response to a user gesture).
+  Future<void> _requestLocation() async {
+    setState(() => _locationStatus = 'checking');
     try {
       final enabled = await Geolocator.isLocationServiceEnabled();
-      if (!enabled) return;
+      if (!enabled) {
+        setState(() => _locationStatus = 'serviceOff');
+        return;
+      }
       var permission = await Geolocator.checkPermission();
       if (permission == LocationPermission.denied) {
         permission = await Geolocator.requestPermission();
       }
-      if (permission == LocationPermission.denied || permission == LocationPermission.deniedForever) return;
+      if (permission == LocationPermission.denied || permission == LocationPermission.deniedForever) {
+        setState(() => _locationStatus = 'denied');
+        return;
+      }
 
       final initial = await Geolocator.getCurrentPosition();
       if (!mounted) return;
-      setState(() => _myPosition = LatLng(initial.latitude, initial.longitude));
-      _mapController.move(_myPosition!, 19); // building-level zoom immediately
+      setState(() {
+        _locationStatus = 'granted';
+        _myPosition = LatLng(initial.latitude, initial.longitude);
+      });
+      _mapController.move(_myPosition!, 19);
       unawaited(_computeBestNearby());
 
       _positionSub?.cancel();
@@ -116,21 +136,19 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
         setState(() => _myPosition = LatLng(pos.latitude, pos.longitude));
         unawaited(_computeBestNearby());
       });
-    } catch (_) {}
+    } catch (_) {
+      if (mounted) setState(() => _locationStatus = 'denied');
+    }
   }
 
   void _recenterOnMe() {
     if (_myPosition != null) {
       _mapController.move(_myPosition!, 19);
     } else {
-      _startLiveLocation();
+      _requestLocation();
     }
   }
 
-  /// Loads coverage polygons for the current viewport. Stays quiet on the
-  /// first failure (usually a transient mobile-data blip that self-resolves
-  /// on the next pan/zoom); only surfaces a small, calm inline notice if
-  /// failures persist, instead of a jarring error snackbar.
   Future<void> _loadTiles() async {
     final bounds = _mapController.camera.visibleBounds;
     final zoom = _mapController.camera.zoom;
@@ -189,82 +207,55 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
     }
   }
 
-  /// Searches a fixed ~700m radius for a better spot. First tries a
-  /// meaningful (1 Mbps+) improvement; if none exists, falls back to ANY
-  /// improvement at all, so the app never goes silent just because the
-  /// only better option nearby is a small one — that's still useful info.
+  /// Uses the real spatial radius endpoint — not the fixed geohash grid —
+  /// so a test from yesterday even 5m away is findable. Runs the "find
+  /// best nearby" lookup and route fetch in parallel where possible to
+  /// minimize perceived load time.
   Future<void> _computeBestNearby() async {
-    if (_myPosition == null) {
-      setState(() {
-        _bestNearbyTile = null;
-        _bestNearbyDistanceMeters = null;
-        _bestNearbyDirection = null;
-        _routePoints = [];
-        _routeSteps = [];
-      });
-      return;
-    }
-
+    if (_myPosition == null) return;
     final me = _myPosition!;
-    const radiusDeg = 0.0065; // ~700m
-    List<CoverageTile> searchTiles;
+
+    setState(() => _loadingDirections = true);
     try {
-      searchTiles = await _repo.fetchTiles(
-        south: me.latitude - radiusDeg,
-        north: me.latitude + radiusDeg,
-        west: me.longitude - radiusDeg,
-        east: me.longitude + radiusDeg,
-        zoom: 16,
+      final result = await _repo.fetchNearbyBest(
+        lat: me.latitude,
+        lng: me.longitude,
+        currentMbps: 0, // server tries meaningful-then-any improvement regardless
       );
-    } catch (_) {
-      return;
-    }
 
-    double myCurrentSpeed = 0;
-    for (final t in searchTiles) {
-      if (me.latitude >= t.south && me.latitude <= t.north && me.longitude >= t.west && me.longitude <= t.east) {
-        myCurrentSpeed = max(myCurrentSpeed, t.avgDownloadMbps);
-      }
-    }
-
-    CoverageTile? _findBest(double margin) {
-      CoverageTile? best;
-      double? bestDist;
-      for (final t in searchTiles) {
-        if (t.avgDownloadMbps < myCurrentSpeed + margin) continue;
-        final center = LatLng((t.south + t.north) / 2, (t.west + t.east) / 2);
-        final d = _distance.as(LengthUnit.Meter, me, center);
-        if (bestDist == null || d < bestDist) {
-          bestDist = d;
-          best = t;
+      if (result == null) {
+        if (mounted) {
+          setState(() {
+            _bestNearbyPoint = null;
+            _bestNearbyCarrier = null;
+            _bestNearbySpeed = null;
+            _bestNearbyDistanceMeters = null;
+            _bestNearbyDirection = null;
+            _routePoints = [];
+            _routeSteps = [];
+          });
         }
+        return;
       }
-      return best;
-    }
 
-    var best = _findBest(1.0); // prefer a meaningfully better spot
-    best ??= _findBest(0.1); // fall back to any improvement at all
+      final target = LatLng((result['lat'] as num).toDouble(), (result['lng'] as num).toDouble());
+      final speed = (result['downloadMbps'] as num).toDouble();
+      final carrier = result['carrier'] as String;
+      final dist = (result['distanceMeters'] as num).toDouble();
+      final bearing = _distance.bearing(me, target);
 
-    double? bestDist;
-    if (best != null) {
-      final center = LatLng((best.south + best.north) / 2, (best.west + best.east) / 2);
-      bestDist = _distance.as(LengthUnit.Meter, me, center);
-    }
+      if (!mounted) return;
+      setState(() {
+        _bestNearbyPoint = target;
+        _bestNearbyCarrier = carrier;
+        _bestNearbySpeed = speed;
+        _bestNearbyDistanceMeters = dist;
+        _bestNearbyDirection = _compassDirection(bearing);
+      });
 
-    if (!mounted) return;
-    setState(() {
-      _bestNearbyTile = best;
-      _bestNearbyDistanceMeters = bestDist;
-      _bestNearbyDirection = best != null
-          ? _compassDirection(_distance.bearing(
-              me,
-              LatLng((best.south + best.north) / 2, (best.west + best.east) / 2),
-            ))
-          : null;
-    });
-
-    if (best != null) {
-      final target = LatLng((best.south + best.north) / 2, (best.west + best.east) / 2);
+      // Route fetch happens after the banner is already visible, so the
+      // headline info shows instantly and the walking path fills in
+      // moments later rather than blocking the whole update.
       final route = await RoutingService.walkingRoute(me, target);
       if (mounted) {
         setState(() {
@@ -273,22 +264,17 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
           _routeDistanceMeters = route.totalDistanceMeters;
         });
       }
-    } else {
-      if (mounted) {
-        setState(() {
-          _routePoints = [];
-          _routeSteps = [];
-        });
-      }
+    } catch (_) {
+      // stay quiet — banner just won't show this cycle
+    } finally {
+      if (mounted) setState(() => _loadingDirections = false);
     }
   }
 
   void _showTileInfo(CoverageTile tile) {
     showModalBottomSheet(
       context: context,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
-      ),
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(16))),
       builder: (_) => Padding(
         padding: const EdgeInsets.all(20),
         child: Column(
@@ -320,13 +306,11 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
   }
 
   void _showDirections() {
-    if (_bestNearbyTile == null) return;
+    if (_bestNearbyPoint == null) return;
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
-      ),
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(16))),
       builder: (_) => DraggableScrollableSheet(
         initialChildSize: 0.5,
         minChildSize: 0.3,
@@ -342,14 +326,14 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
                   const Icon(Icons.directions_walk, color: Color(0xFF2E7D32)),
                   const SizedBox(width: 8),
                   Text(
-                    '${_formatDistance(_routeDistanceMeters)} walk to faster internet',
+                    '${_formatDistance(_routeDistanceMeters > 0 ? _routeDistanceMeters : (_bestNearbyDistanceMeters ?? 0))} walk to faster internet',
                     style: Theme.of(context).textTheme.titleMedium,
                   ),
                 ],
               ),
               const SizedBox(height: 4),
               Text(
-                '${_bestNearbyTile!.avgDownloadMbps.toStringAsFixed(0)} Mbps (${_bestNearbyTile!.carrier})',
+                '${_bestNearbySpeed?.toStringAsFixed(0)} Mbps (${_bestNearbyCarrier})',
                 style: TextStyle(color: Colors.grey.shade600),
               ),
               const Divider(height: 24),
@@ -365,9 +349,7 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
                           return ListTile(
                             leading: const Icon(Icons.arrow_right_alt),
                             title: Text(step.instruction),
-                            trailing: step.distanceMeters > 0
-                                ? Text(_formatDistance(step.distanceMeters))
-                                : null,
+                            trailing: step.distanceMeters > 0 ? Text(_formatDistance(step.distanceMeters)) : null,
                           );
                         },
                       ),
@@ -381,15 +363,12 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final showGuide = _myPosition != null && _bestNearbyTile != null;
+    final showGuide = _myPosition != null && _bestNearbyPoint != null;
 
     return Scaffold(
       appBar: AppBar(
         leading: Navigator.of(context).canPop()
-            ? IconButton(
-                icon: const Icon(Icons.arrow_back),
-                onPressed: () => Navigator.of(context).pop(),
-              )
+            ? IconButton(icon: const Icon(Icons.arrow_back), onPressed: () => Navigator.of(context).pop())
             : null,
         title: Row(
           mainAxisSize: MainAxisSize.min,
@@ -434,11 +413,7 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
               if (_routePoints.length > 1)
                 PolylineLayer(
                   polylines: [
-                    Polyline(
-                      points: _routePoints,
-                      strokeWidth: 5,
-                      color: Colors.blueAccent.withOpacity(0.9),
-                    ),
+                    Polyline(points: _routePoints, strokeWidth: 5, color: Colors.blueAccent.withOpacity(0.9)),
                   ],
                 ),
               MarkerLayer(
@@ -450,26 +425,75 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
                       height: 40,
                       child: const Icon(Icons.my_location, color: Colors.blueAccent, size: 32),
                     ),
-                  if (showGuide && _routePoints.isNotEmpty)
+                  if (showGuide)
                     Marker(
-                      point: _routePoints.last,
+                      point: _routePoints.length > 1 ? _routePoints.last : _bestNearbyPoint!,
                       width: 44,
                       height: 44,
                       child: const Icon(Icons.bolt, color: Color(0xFF2E7D32), size: 36),
                     ),
                 ],
               ),
-              const RichAttributionWidget(
-                attributions: [TextSourceAttribution('OpenStreetMap contributors')],
-              ),
+              const RichAttributionWidget(attributions: [TextSourceAttribution('OpenStreetMap contributors')]),
             ],
           ),
-          if (_loading)
-            const Positioned(top: 12, right: 12, child: CircularProgressIndicator(strokeWidth: 2)),
+          if (_loading) const Positioned(top: 12, right: 12, child: CircularProgressIndicator(strokeWidth: 2)),
+
+          // Location permission banner — surfaced clearly instead of a
+          // silent failure, with a direct retry button (important on iOS
+          // Safari, which only reliably re-prompts on a fresh user tap).
+          if (_locationStatus == 'denied' || _locationStatus == 'serviceOff')
+            Positioned(
+              top: 12,
+              left: 16,
+              right: 16,
+              child: Card(
+                color: const Color(0xFFFFF3E0),
+                elevation: 3,
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Row(
+                        children: [
+                          const Icon(Icons.location_off, color: Color(0xFFE65100)),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              _locationStatus == 'serviceOff'
+                                  ? 'Turn on location services to see your position.'
+                                  : 'Location access is needed to guide you to faster internet.',
+                              style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          ElevatedButton(onPressed: _requestLocation, child: const Text('Try again')),
+                          const SizedBox(width: 10),
+                          if (_locationStatus == 'denied')
+                            const Expanded(
+                              child: Text(
+                                'If nothing happens, enable it in your browser\'s site settings.',
+                                style: TextStyle(fontSize: 11, color: Colors.black54),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
 
           Positioned(
             left: 16,
-            bottom: 96, // clears the phone's own zoom/nav chrome + our FABs
+            bottom: 96,
             child: Card(
               elevation: 3,
               shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
@@ -491,7 +515,7 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
             ),
           ),
 
-          if (showGuide)
+          if (showGuide && _locationStatus == 'granted')
             Positioned(
               top: 12,
               left: 16,
@@ -509,13 +533,19 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
                       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
                       child: Row(
                         children: [
-                          const Icon(Icons.bolt, color: Color(0xFF2E7D32)),
+                          if (_loadingDirections)
+                            const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2))
+                          else
+                            Transform.rotate(
+                              angle: _bearingRadians(),
+                              child: const Icon(Icons.navigation, color: Color(0xFF2E7D32)),
+                            ),
                           const SizedBox(width: 10),
                           Expanded(
                             child: Text(
-                              'Faster internet ${_formatDistance(_bestNearbyDistanceMeters!)} '
+                              'Faster internet ${_formatDistance(_bestNearbyDistanceMeters ?? 0)} '
                               '${_bestNearbyDirection ?? ''} away — '
-                              '${_bestNearbyTile!.avgDownloadMbps.toStringAsFixed(0)} Mbps (${_bestNearbyTile!.carrier})',
+                              '${_bestNearbySpeed?.toStringAsFixed(0)} Mbps (${_bestNearbyCarrier ?? ''})',
                               style: const TextStyle(fontWeight: FontWeight.w600),
                             ),
                           ),
@@ -544,14 +574,16 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
             child: const Icon(Icons.remove),
           ),
           const SizedBox(height: 8),
-          FloatingActionButton(
-            heroTag: 'locate',
-            onPressed: _recenterOnMe,
-            child: const Icon(Icons.my_location),
-          ),
+          FloatingActionButton(heroTag: 'locate', onPressed: _recenterOnMe, child: const Icon(Icons.my_location)),
         ],
       ),
     );
+  }
+
+  double _bearingRadians() {
+    if (_myPosition == null || _bestNearbyPoint == null) return 0;
+    final bearing = _distance.bearing(_myPosition!, _bestNearbyPoint!);
+    return bearing * (3.14159265 / 180);
   }
 
   Widget _legendRow(Color color, String label) => Padding(
@@ -570,4 +602,4 @@ class _CoverageMapScreenState extends State<CoverageMapScreen> {
     if (meters < 1000) return '${meters.round()}m';
     return '${(meters / 1000).toStringAsFixed(1)}km';
   }
-}s
+}

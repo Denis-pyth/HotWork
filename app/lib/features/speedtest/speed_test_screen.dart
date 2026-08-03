@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
@@ -17,7 +18,7 @@ class SpeedTestScreen extends StatefulWidget {
 class _SpeedTestScreenState extends State<SpeedTestScreen> {
   static const carriers = ['MTN', 'Airtel', 'Glo', 'T2'];
   String _carrier = 'MTN';
-  
+
   String _phase = 'loading';
   SpeedTestResult? _result;
   String? _errorMessage;
@@ -105,6 +106,11 @@ class _SpeedTestScreenState extends State<SpeedTestScreen> {
           _saveMessage = 'Added to the coverage map.';
           _lastPosition = LatLng(position.latitude, position.longitude);
         });
+        // Refresh tiles immediately instead of waiting up to 10 minutes for
+        // the next scheduled recompute — makes the map feel live.
+        unawaited(
+          http.post(Uri.parse('${widget.backendBaseUrl}/api/ranking/tiles/recompute')),
+        );
       } else {
         setState(() => _saveMessage = 'Could not save this result to the map.');
       }
@@ -165,8 +171,6 @@ class _SpeedTestScreenState extends State<SpeedTestScreen> {
                 }).toList(),
               ),
               const SizedBox(height: 40),
-
-              // Fast.com-style big animated number, shown during ping/download.
               if (_phase != 'error') ...[
                 SizedBox(
                   width: 220,
@@ -197,10 +201,7 @@ class _SpeedTestScreenState extends State<SpeedTestScreen> {
                             ),
                           ),
                           const SizedBox(height: 4),
-                          Text(
-                            'Mbps',
-                            style: TextStyle(color: Colors.grey.shade600, fontWeight: FontWeight.w600),
-                          ),
+                          Text('Mbps', style: TextStyle(color: Colors.grey.shade600, fontWeight: FontWeight.w600)),
                         ],
                       ),
                     ],
@@ -209,13 +210,9 @@ class _SpeedTestScreenState extends State<SpeedTestScreen> {
                 const SizedBox(height: 12),
                 Text(_phaseLabel, style: Theme.of(context).textTheme.titleSmall),
               ],
-
               const SizedBox(height: 24),
               if (_result != null) ...[
-                Text(
-                  'Upload: ${_result!.uploadMbps.toStringAsFixed(1)} Mbps',
-                  style: const TextStyle(fontSize: 16, color: Colors.grey),
-                ),
+                Text('Upload: ${_result!.uploadMbps.toStringAsFixed(1)} Mbps', style: const TextStyle(fontSize: 16, color: Colors.grey)),
                 const SizedBox(height: 12),
                 if (_saveMessage != null)
                   Text(_saveMessage!, style: const TextStyle(color: Colors.grey, fontSize: 12)),

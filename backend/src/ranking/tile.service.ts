@@ -41,6 +41,14 @@ export interface TileResult {
   updatedAt: string;
 }
 
+export interface NearbyBestResult {
+  lat: number;
+  lng: number;
+  carrier: string;
+  downloadMbps: number;
+  distanceMeters: number;
+}
+
 @Injectable()
 export class TileService {
   private readonly logger = new Logger(TileService.name);
@@ -50,6 +58,8 @@ export class TileService {
     @Inject(REDIS_CLIENT) private readonly redis: Redis,
   ) {}
 
+  // This is the only place that touches Postgres for the heatmap. Every map
+  // pan by every user reads from Redis instead — see getTilesInBounds below.
   @Cron('*/10 * * * *')
   async recomputeTiles(): Promise<void> {
     for (const precision of PRECISIONS) {
@@ -100,6 +110,8 @@ export class TileService {
     }
   }
 
+  // Reads only ever hit Redis — this is the hot path every map user calls
+  // on every pan/zoom, so it must never fall through to Postgres.
   async getTilesInBounds(
     precision: number,
     south: number,
@@ -112,7 +124,7 @@ export class TileService {
 
     const results: TileResult[] = [];
     for (const [cell, json] of Object.entries(all)) {
-      const bbox = ngeohash.decode_bbox(cell);
+      const bbox = ngeohash.decode_bbox(cell); // [minlat, minlon, maxlat, maxlon]
       const [cellSouth, cellWest, cellNorth, cellEast] = bbox;
 
       const intersects =
@@ -127,5 +139,48 @@ export class TileService {
       });
     }
     return results;
+  }
+
+  // True spatial radius search against raw readings — not tied to the
+  // fixed geohash grid used for heatmap tiles. This is what makes "a test
+  // 5m away" findable even if it falls on the other side of a tile
+  // boundary. Tries a meaningful improvement first, falls back to any
+  // improvement at all.
+  async findBestNearby(
+    lat: number,
+    lng: number,
+    currentMbps: number,
+    radiusMeters = 700,
+  ): Promise<NearbyBestResult | null> {
+    const query = async (minMbps: number) => {
+      return this.readingRepo.query(
+        `SELECT
+           "downloadMbps" AS downloadmbps,
+           carrier,
+           ST_Y(location::geometry) AS lat,
+           ST_X(location::geometry) AS lng,
+           ST_Distance(location, ST_SetSRID(ST_MakePoint($2, $1), 4326)::geography) AS distancemeters
+         FROM readings
+         WHERE "createdAt" > NOW() - INTERVAL '30 days'
+           AND ST_DWithin(location, ST_SetSRID(ST_MakePoint($2, $1), 4326)::geography, $3)
+           AND "downloadMbps" > $4
+         ORDER BY distancemeters ASC
+         LIMIT 1`,
+        [lat, lng, radiusMeters, minMbps],
+      );
+    };
+
+    let rows = await query(currentMbps + 1); // meaningful improvement first
+    if (rows.length === 0) rows = await query(currentMbps + 0.1); // any improvement
+    if (rows.length === 0) return null;
+
+    const r = rows[0];
+    return {
+      lat: Number(r.lat),
+      lng: Number(r.lng),
+      carrier: r.carrier,
+      downloadMbps: Number(r.downloadmbps),
+      distanceMeters: Number(r.distancemeters),
+    };
   }
 }

@@ -1,5 +1,5 @@
 import { Controller, Get, Post, Query } from '@nestjs/common';
-import { IsIn, IsLatitude, IsLongitude } from 'class-validator';
+import { IsIn, IsLatitude, IsLongitude, IsNumber, IsOptional } from 'class-validator';
 import { Type } from 'class-transformer';
 import { TileService } from './tile.service';
 
@@ -11,11 +11,18 @@ class TilesQueryDto {
   @Type(() => Number) @IsLongitude() east: number;
 }
 
-@Controller('ranking/tiles')
+class NearbyBestDto {
+  @Type(() => Number) @IsLatitude() lat: number;
+  @Type(() => Number) @IsLongitude() lng: number;
+  @Type(() => Number) @IsNumber() currentMbps: number;
+  @Type(() => Number) @IsOptional() @IsNumber() radius?: number;
+}
+
+@Controller('ranking')
 export class TilesController {
   constructor(private readonly tileService: TileService) {}
 
-  @Get()
+  @Get('tiles')
   get(@Query() query: TilesQueryDto) {
     return this.tileService.getTilesInBounds(
       query.precision,
@@ -26,7 +33,12 @@ export class TilesController {
     );
   }
 
-  @Post('recompute')
+  @Get('nearby-best')
+  nearbyBest(@Query() query: NearbyBestDto) {
+    return this.tileService.findBestNearby(query.lat, query.lng, query.currentMbps, query.radius ?? 700);
+  }
+
+  @Post('tiles/recompute')
   async recompute() {
     await this.tileService.recomputeTiles();
     return { status: 'ok' };
